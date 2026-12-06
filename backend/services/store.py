@@ -90,14 +90,18 @@ def update_preferences(user_id, data):
             db.execute("UPDATE journals SET memory_permission=0 WHERE user_id=?", (user_id,))
 
 
-def add_message(user_id, role, content, session_id, content_id):
+def add_message(user_id, role, content, session_id, content_id, *, quote=None, article=None):
     message_id = "msg_" + uuid.uuid4().hex[:10]
-    created, _, _ = now_parts()
+    created, today, clock = now_parts()
     with connect() as db:
         db.execute(
             "INSERT INTO messages(id,user_id,role,content,session_id,content_id,created_at) VALUES(?,?,?,?,?,?,?)",
             (message_id, user_id, role, content, session_id, content_id, created),
         )
+        if role == "user" and content_id and article and isinstance(quote, dict) and isinstance(quote.get("text"), str):
+            original = quote["text"].strip()[:3000]
+            if original:
+                link_quote(db, user_id, article, original, quote, session_id, message_id, created, today, clock)
     return message_id
 
 
@@ -111,14 +115,64 @@ def recent_messages(user_id, session_id, limit=8, exclude=None):
     return [dict(row) for row in reversed(rows)]
 
 
-def messages_for_content(user_id, content_id):
+def messages_for_content(user_id, content_id, *, session_id=None):
+    query = "SELECT id,role,content,session_id,content_id,created_at FROM messages WHERE user_id=? AND content_id=?"
+    order = " ORDER BY created_at ASC,rowid ASC"
     with connect() as db:
-        rows = db.execute(
-            """SELECT id,role,content,session_id,content_id,created_at FROM messages
-            WHERE user_id=? AND content_id=? ORDER BY created_at ASC LIMIT 80""",
-            (user_id, content_id),
-        ).fetchall()
+        if session_id is None:
+            rows = db.execute(query + order + " LIMIT 80", (user_id, content_id)).fetchall()
+        else:
+            rows = db.execute(query + " AND session_id=?" + order, (user_id, content_id, session_id)).fetchall()
     return [dict(row) for row in rows]
+
+
+def quote_offset(value):
+    try:
+        offset = int(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return offset if 0 <= offset <= 2147483647 else None
+
+
+def quote_at_offset(db, user_id, content_id, original, offset):
+    if offset is None or not content_id:
+        return None
+    return db.execute(
+        """SELECT note_id, record_mode FROM notes
+        WHERE user_id=? AND content_id=? AND anchor_offset=? AND original_text=?
+        AND record_mode IN ('highlight','quote')
+        ORDER BY created_at ASC, rowid ASC LIMIT 1""", (user_id, content_id, offset, original),
+    ).fetchone()
+
+
+def link_quote(db, user_id, article, original, quote, session_id, message_id, created, today, clock):
+    content_id = article["content_id"]
+    offset = quote_offset(quote.get("anchorOffset"))
+    note_id = quote.get("noteId")
+    saved = None
+    if isinstance(note_id, str) and note_id:
+        saved = db.execute(
+            """SELECT note_id, original_text FROM notes WHERE user_id=? AND content_id=? AND note_id=?
+            AND record_mode IN ('highlight','quote')""", (user_id, content_id, note_id),
+        ).fetchone()
+        if saved and saved["original_text"].split() != original.split():
+            saved = None
+    saved = saved or quote_at_offset(db, user_id, content_id, original, offset)
+    if saved:
+        note_id = saved["note_id"]
+    else:
+        note_id = "note_" + uuid.uuid4().hex[:10]
+        db.execute(
+            """INSERT INTO notes (note_id,user_id,content_id,source_message_ids,original_text,note_text,
+            record_mode,memory_permission,content_url,content_title,entry_date,entry_time,is_demo,created_at,anchor_offset)
+            VALUES(?,?,?,?,?,?,'quote',0,?,?,?,?,?,?,?)""",
+            (note_id, user_id, content_id, "[]", original, original, article["url"], article["title"],
+             today, clock, int(article["is_demo"]), created, offset),
+        )
+    db.execute(
+        "INSERT INTO quote_message_links (user_id,note_id,session_id,message_id,created_at) VALUES(?,?,?,?,?)",
+        (user_id, note_id, session_id, message_id, created),
+    )
 
 
 def save_note(user_id, text, *, content_id="", content_url="", content_title="", source_message_id=None,
@@ -134,12 +188,20 @@ def save_note(user_id, text, *, content_id="", content_url="", content_title="",
     if record_mode != "highlight":
         linked = ""
         anchor_offset = None
-    try:
-        anchor_offset = int(anchor_offset) if anchor_offset is not None and anchor_offset != "" else None
-    except (TypeError, ValueError):
-        anchor_offset = None
+    anchor_offset = quote_offset(anchor_offset)
     with connect() as db:
+        if record_mode == "highlight" and anchor_offset is not None:
+            db.execute("BEGIN IMMEDIATE")
         permission = db.execute("SELECT memory_permission FROM preferences WHERE user_id=?", (user_id,)).fetchone()[0]
+        if record_mode == "highlight":
+            existing = quote_at_offset(db, user_id, content_id[:200], original, anchor_offset)
+            if existing:
+                if existing["record_mode"] == "quote":
+                    db.execute(
+                        "UPDATE notes SET record_mode='highlight', highlight_id=?, memory_permission=? WHERE user_id=? AND note_id=?",
+                        (linked[:80], permission, user_id, existing["note_id"]),
+                    )
+                return existing["note_id"]
         db.execute(
             """INSERT OR REPLACE INTO notes
             (note_id,user_id,content_id,source_message_ids,original_text,note_text,record_mode,memory_permission,
@@ -155,12 +217,14 @@ def save_note(user_id, text, *, content_id="", content_url="", content_title="",
 def delete_note(user_id, note_id):
     with connect() as db:
         cursor = db.execute("DELETE FROM notes WHERE note_id=? AND user_id=?", (note_id, user_id))
+        db.execute("DELETE FROM quote_message_links WHERE user_id=? AND note_id=?", (user_id, note_id))
         return cursor.rowcount > 0
 
 
 def delete_highlight_note(user_id, note_id):
     """Delete one excerpt only when it was created from a highlight."""
     with connect() as db:
+        db.execute("BEGIN IMMEDIATE")
         row = db.execute(
             "SELECT record_mode FROM notes WHERE note_id=? AND user_id=?",
             (note_id, user_id),
@@ -169,6 +233,10 @@ def delete_highlight_note(user_id, note_id):
             return "missing"
         if row["record_mode"] != "highlight":
             return "protected"
+        if db.execute("SELECT 1 FROM quote_message_links WHERE user_id=? AND note_id=?", (user_id, note_id)).fetchone():
+            db.execute("UPDATE notes SET record_mode='quote', highlight_id='', memory_permission=0 WHERE user_id=? AND note_id=?",
+                       (user_id, note_id))
+            return "quote_retained"
         cursor = db.execute(
             "DELETE FROM notes WHERE note_id=? AND user_id=? AND record_mode='highlight'",
             (note_id, user_id),
@@ -405,12 +473,18 @@ def _article(row):
     }
 
 
-def _note(row):
+def _note(row, quote_links):
+    try:
+        message_ids = json.loads(row["source_message_ids"] or "[]")
+    except json.JSONDecodeError:
+        message_ids = []
     return {
         "id": row["note_id"],
         "article": row["content_id"] or None,
         "date": row["entry_date"],
         "time": row["entry_time"],
+        "createdAt": row["created_at"],
+        "creationOrder": row["creation_order"],
         "text": row["note_text"],
         "original_text": row["original_text"],
         "record_mode": row["record_mode"],
@@ -420,6 +494,8 @@ def _note(row):
         "memory_permission": bool(row["memory_permission"]),
         "highlight_id": row["highlight_id"] if "highlight_id" in row.keys() else "",
         "anchor_offset": row["anchor_offset"] if "anchor_offset" in row.keys() else None,
+        "sourceMessageIds": message_ids if isinstance(message_ids, list) else [],
+        "quoteLinks": quote_links,
     }
 
 
@@ -452,15 +528,19 @@ def library(user_id):
     with connect() as db:
         articles = []
         for row in db.execute(
-            """SELECT h.*, MAX(COALESCE(n.created_at,''), COALESCE(m.created_at,'')) AS last_interaction,
-                COUNT(DISTINCT n.note_id) AS note_count, COUNT(DISTINCT m.id) AS message_count
+            """WITH note_counts AS (
+                SELECT content_id, COUNT(*) AS count, MAX(created_at) AS last FROM notes WHERE user_id=? GROUP BY content_id
+            ), message_counts AS (
+                SELECT content_id, COUNT(*) AS count, MAX(created_at) AS last FROM messages
+                WHERE user_id=? AND role='user' AND trim(content)<>'' GROUP BY content_id
+            )
+            SELECT h.*, MAX(COALESCE(n.last,''), COALESCE(m.last,'')) AS last_interaction,
+                COALESCE(n.count,0) AS note_count, COALESCE(m.count,0) AS message_count
             FROM reading_history h
-            LEFT JOIN notes n ON n.user_id=h.user_id AND n.content_id=h.content_id
-            LEFT JOIN messages m ON m.user_id=h.user_id AND m.content_id=h.content_id AND m.role='user'
+            LEFT JOIN note_counts n ON n.content_id=h.content_id
+            LEFT JOIN message_counts m ON m.content_id=h.content_id
             WHERE h.user_id=?
-            GROUP BY h.user_id,h.id
-            ORDER BY CASE WHEN COUNT(DISTINCT n.note_id)>0 OR COUNT(DISTINCT m.id)>0 THEN 0 ELSE 1 END,
-                last_interaction DESC, h.opened_at DESC""", (user_id,)
+            ORDER BY h.opened_at DESC, h.rowid DESC""", (user_id, user_id, user_id)
         ):
             item = _article(row)
             note_count = int(row["note_count"] or 0)
@@ -470,8 +550,16 @@ def library(user_id):
             if note_count or message_count:
                 item["interaction_at"] = row["last_interaction"]
             articles.append(item)
-        notes = [_note(row) for row in db.execute(
-            "SELECT * FROM notes WHERE user_id=? ORDER BY created_at DESC", (user_id,)
+        links = {}
+        for row in db.execute(
+            """SELECT note_id,session_id,message_id,created_at FROM quote_message_links
+            WHERE user_id=? ORDER BY created_at ASC,rowid ASC""", (user_id,),
+        ):
+            links.setdefault(row["note_id"], []).append({
+                "sessionId": row["session_id"], "messageId": row["message_id"], "createdAt": row["created_at"],
+            })
+        notes = [_note(row, links.get(row["note_id"], [])) for row in db.execute(
+            "SELECT rowid AS creation_order,* FROM notes WHERE user_id=? ORDER BY created_at DESC,rowid DESC", (user_id,)
         )]
         journals = [_journal(row) for row in db.execute(
             "SELECT * FROM journals WHERE user_id=? ORDER BY created_at DESC", (user_id,)
@@ -484,23 +572,36 @@ def conversations(user_id):
     with connect() as db:
         rows = db.execute(
             """SELECT id,role,content,session_id,content_id,created_at FROM messages
-            WHERE user_id=? ORDER BY created_at ASC""",
+            WHERE user_id=? ORDER BY created_at ASC,rowid ASC""",
             (user_id,),
         ).fetchall()
         demo = db.execute("SELECT demo_loaded FROM preferences WHERE user_id=?", (user_id,)).fetchone()[0]
-        titles = {row["id"]: row["title"] for row in db.execute("SELECT id,title FROM reading_history WHERE user_id=?", (user_id,))}
+        article_rows = db.execute(
+            "SELECT id,content_id,title,is_demo FROM reading_history WHERE user_id=? ORDER BY opened_at DESC,rowid DESC",
+            (user_id,),
+        ).fetchall()
+        articles = {}
+        for row in article_rows:
+            if row["content_id"]:
+                articles.setdefault(row["content_id"], row)
+        for row in article_rows:
+            articles.setdefault(row["id"], row)
     grouped = {}
     for row in rows:
-        grouped.setdefault(row["session_id"], []).append(row)
+        source_id = row["content_id"]
+        article = articles.get(source_id)
+        content_id = article["content_id"] if article and article["content_id"] else source_id
+        grouped.setdefault((row["session_id"], content_id), []).append(row)
     items = []
-    for session_id, messages in grouped.items():
-        content_id = messages[-1]["content_id"]
+    for (session_id, content_id), messages in grouped.items():
+        article = articles.get(content_id)
+        title = article["title"] if article else ""
         items.append({
             "sessionId": session_id,
-            "title": titles.get(content_id) or "共读对话",
+            "title": title or "共读对话",
             "startedAt": messages[0]["created_at"],
-            "isDemo": False,
-            "source": {"id": content_id, "title": titles.get(content_id) or "", "summary": ""},
+            "isDemo": bool(article and article["is_demo"]),
+            "source": {"id": content_id, "title": title, "summary": ""},
             "messages": [
                 {"id": item["id"], "role": item["role"], "content": item["content"], "createdAt": item["created_at"]}
                 for item in messages if item["role"] in ("user", "assistant")
@@ -566,6 +667,8 @@ def seed_demo(user_id):
 def clear_demo(user_id):
     with connect() as db:
         db.execute("DELETE FROM reading_history WHERE user_id=? AND is_demo=1", (user_id,))
+        db.execute("DELETE FROM quote_message_links WHERE user_id=? AND note_id IN (SELECT note_id FROM notes WHERE user_id=? AND is_demo=1)",
+                   (user_id, user_id))
         db.execute("DELETE FROM notes WHERE user_id=? AND is_demo=1", (user_id,))
         db.execute("DELETE FROM journals WHERE user_id=? AND is_demo=1", (user_id,))
         db.execute("UPDATE preferences SET demo_loaded=0 WHERE user_id=?", (user_id,))

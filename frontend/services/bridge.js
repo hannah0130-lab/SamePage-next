@@ -26,9 +26,7 @@ function conversationNotes(articles) {
     if (!messages.length) return [];
     const stamp = /^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2})/.exec(conversation.startedAt || '');
     const sourceId = conversation.source?.id;
-    const matches = sourceId ? [] : articles.filter((item) => item.title === conversation.source?.title);
-    const article = articles.find((item) => sourceId && (item.id === sourceId || item.contentId === sourceId)) ||
-      (matches.length === 1 ? matches[0] : null);
+    const article = articles.find((item) => sourceId && (item.id === sourceId || item.contentId === sourceId));
     return [{
       id: 'conversation-' + encodeURIComponent(conversation.sessionId),
       article: article?.id || sourceId || null,
@@ -55,9 +53,12 @@ function refreshSharedLibrary() {
     } catch {
       readingConversationsError = '阅读对话暂时无法读取。';
     }
+    // Keep old journal source IDs resolvable without adding chat transcripts to new selections.
+    const savedSources = new Set(library.journals.flatMap(journal => journal.sources || []));
+    const legacyConversationNotes = conversationNotes(library.articles).filter(note => savedSources.has(note.id));
     data = {
       ...data, articles: library.articles, journals: library.journals,
-      notes: [...library.notes, ...conversationNotes(library.articles)],
+      notes: [...library.notes, ...legacyConversationNotes],
     };
     writeLibraryState(data);
   });

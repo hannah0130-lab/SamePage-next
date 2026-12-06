@@ -1,7 +1,7 @@
 """One local process serves the desktop UI and both product APIs."""
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 import hashlib
 import hmac
 import json
@@ -109,14 +109,11 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/conversations":
             self.send_json(store.conversations(user_id))
             return
-        if path.startswith("/api/messages"):
-            content_id = ""
-            query = urlparse(self.path).query
-            for part in query.split("&"):
-                key, _, value = part.partition("=")
-                if key == "content_id":
-                    content_id = value
-            self.send_json({"messages": store.messages_for_content(user_id, content_id)})
+        if path == "/api/messages":
+            query = parse_qs(urlparse(self.path).query)
+            content_id = query.get("content_id", [""])[0]
+            session_id = query.get("session_id", [None])[0]
+            self.send_json({"messages": store.messages_for_content(user_id, content_id, session_id=session_id)})
             return
         self._static(path)
 
@@ -277,6 +274,8 @@ class Handler(BaseHTTPRequestHandler):
             result = store.delete_highlight_note(user_id, path.rsplit("/", 1)[-1])
             if result == "deleted":
                 self.send_json({"ok": True, "deleted": True})
+            elif result == "quote_retained":
+                self.send_json({"ok": True, "deleted": True, "quote_retained": True})
             elif result == "protected":
                 self.send_json({"ok": False, "deleted": False, "message": "这不是高亮生成的摘录，已保留。"}, 409)
             else:

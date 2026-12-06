@@ -36,6 +36,14 @@ CREATE TABLE IF NOT EXISTS notes(
   anchor_offset INTEGER,
   PRIMARY KEY (user_id, note_id)
 );
+CREATE TABLE IF NOT EXISTS quote_message_links(
+  user_id TEXT NOT NULL,
+  note_id TEXT NOT NULL,
+  session_id TEXT NOT NULL,
+  message_id TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (user_id, note_id, message_id)
+);
 CREATE TABLE IF NOT EXISTS memories(
   id TEXT PRIMARY KEY,
   user_id TEXT,

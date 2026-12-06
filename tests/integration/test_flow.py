@@ -60,6 +60,72 @@ class IntegratedFlowTest(unittest.TestCase):
         token = cookie.split(";", 1)[0]
         return token, payload
 
+    def test_reading_quotes_keep_real_message_anchors_and_session_boundaries(self):
+        cookie, _ = self.session()
+        article = {"content_id": "quote-article", "title": "引用测试文章", "url": "https://zhuanlan.zhihu.com/p/123"}
+        history_id = "quote-history-alias"
+        self.request("POST", "/api/history", {**article, "id": history_id}, cookie)
+        _, highlight, _ = self.request("POST", "/api/notes", {
+            **article, "text": "这句话用来对话。", "anchor_offset": 14, "record_mode": "highlight",
+        }, cookie)
+        _, only_highlight, _ = self.request("POST", "/api/notes", {
+            **article, "text": "这句话只是高亮。", "anchor_offset": 32, "record_mode": "highlight",
+        }, cookie)
+
+        def chat(session, sentence, **context):
+            return self.request("POST", "/api/chat", {
+                "text": sentence, "session_id": session, "context": {**article, **context},
+            }, cookie)[1]
+
+        initial = chat("quote-session-1", "先聊聊文章的开头。", selected_text="旧客户端选区")
+        quote = {"text": "这句话用来对话。", "anchorOffset": 14}
+        first = chat("quote-session-1", "我喜欢这个表达。", quote=quote)
+        second = chat("quote-session-2", "它也让人想到另一件事。", quote={**quote, "noteId": highlight["note_id"]})
+        third = chat("quote-session-2", "这则细节很具体。", quote={"text": "他回头看了一眼。", "anchorOffset": 65})
+        _, library, _ = self.request("GET", "/api/library", cookie=cookie)
+        notes = {note["id"]: note for note in library["notes"]}
+        self.assertEqual(len(notes), 3)
+        self.assertLess(notes[highlight["note_id"]]["creationOrder"], notes[only_highlight["note_id"]]["creationOrder"])
+        self.assertEqual(notes[only_highlight["note_id"]]["quoteLinks"], [])
+        self.assertEqual(
+            [(link["sessionId"], link["messageId"]) for link in notes[highlight["note_id"]]["quoteLinks"]],
+            [("quote-session-1", first["user"]["id"]), ("quote-session-2", second["user"]["id"])],
+        )
+        quote_note = next(note for note in notes.values() if note["record_mode"] == "quote")
+        self.assertEqual(quote_note["original_text"], "他回头看了一眼。")
+        self.assertEqual(quote_note["quoteLinks"][0]["messageId"], third["user"]["id"])
+        _, promoted, _ = self.request("POST", "/api/notes", {
+            **article, "text": quote_note["text"], "anchor_offset": 65, "record_mode": "highlight",
+        }, cookie)
+        self.assertEqual(promoted["note_id"], quote_note["id"])
+        _, cleared, _ = self.request("DELETE", "/api/highlights/" + promoted["note_id"], cookie=cookie)
+        self.assertTrue(cleared["quote_retained"])
+        _, after_clear, _ = self.request("GET", "/api/notes", cookie=cookie)
+        restored_quote = next(note for note in after_clear["notes"] if note["id"] == quote_note["id"])
+        self.assertEqual(restored_quote["record_mode"], "quote")
+        self.assertEqual(restored_quote["quoteLinks"][0]["messageId"], third["user"]["id"])
+
+        _, archive, _ = self.request("GET", "/api/conversations", cookie=cookie)
+        sessions = {item["sessionId"]: item for item in archive["conversations"]}
+        self.assertEqual([message["id"] for message in sessions["quote-session-1"]["messages"]], [
+            initial["user"]["id"], initial["assistant"]["id"], first["user"]["id"], first["assistant"]["id"],
+        ])
+        self.assertEqual(len(sessions["quote-session-2"]["messages"]), 4)
+        self.assertEqual(sessions["quote-session-1"]["source"]["id"], article["content_id"])
+        _, active, _ = self.request("GET", "/api/messages?content_id=quote-article&session_id=quote-session-2", cookie=cookie)
+        self.assertEqual([message["id"] for message in active["messages"]], [
+            second["user"]["id"], second["assistant"]["id"], third["user"]["id"], third["assistant"]["id"],
+        ])
+        alias = chat("quote-session-2", "再补充一个想法。", content_id=history_id)
+        _, archive, _ = self.request("GET", "/api/conversations", cookie=cookie)
+        alias_sessions = [item for item in archive["conversations"] if item["sessionId"] == "quote-session-2"]
+        self.assertEqual(len(alias_sessions), 1)
+        self.assertEqual(alias_sessions[0]["source"]["id"], article["content_id"])
+        self.assertEqual(alias_sessions[0]["messages"][-2]["id"], alias["user"]["id"])
+        other, _ = self.session()
+        self.assertEqual(self.request("GET", "/api/conversations", cookie=other)[1]["conversations"], [])
+        self.assertEqual(self.request("GET", "/api/notes", cookie=other)[1]["notes"], [])
+
     def test_reading_chat_note_journal_and_isolation(self):
         page = urllib.request.urlopen(self.base + "/", timeout=10)
         html = page.read().decode("utf-8")
@@ -250,12 +316,17 @@ class IntegratedFlowTest(unittest.TestCase):
         self.assertEqual([item["content"] for item in a_history["messages"] if item["role"] == "user"], ["我喜欢在雨天散步"])
         self.assertEqual([item["content"] for item in b_history["messages"] if item["role"] == "user"], ["我更喜欢晴天"])
 
-    def test_reading_library_lists_every_opened_article_with_interaction_first(self):
+    def test_reading_library_lists_every_article_by_most_recent_opening(self):
         cookie, _ = self.session()
-        for content_id in ("opened-only", "note-article", "chat-article"):
+        opened_at = {
+            "opened-only": "2026-12-06T11:30:00+08:00",
+            "note-article": "2026-12-06T09:30:00+08:00",
+            "chat-article": "2026-12-06T10:30:00+08:00",
+        }
+        for content_id, stamp in opened_at.items():
             self.request("POST", "/api/history", {
                 "id": content_id, "content_id": content_id, "title": content_id,
-                "url": "/article-01.html", "author": "测试作者",
+                "url": "/article-01.html", "author": "测试作者", "openedAt": stamp,
             }, cookie)
         self.request("POST", "/api/notes", {"id": "note-for-library", "text": "留下的随记", "content_id": "note-article"}, cookie)
         self.request("POST", "/api/chat", {
@@ -264,9 +335,7 @@ class IntegratedFlowTest(unittest.TestCase):
         _, library, _ = self.request("GET", "/api/library", cookie=cookie)
         articles = library["articles"]
         ids = [item["content_id"] for item in articles]
-        self.assertCountEqual(ids, ["opened-only", "note-article", "chat-article"])
-        self.assertLess(ids.index("note-article"), ids.index("opened-only"))
-        self.assertLess(ids.index("chat-article"), ids.index("opened-only"))
+        self.assertEqual(ids, ["opened-only", "chat-article", "note-article"])
         opened = next(item for item in articles if item["content_id"] == "opened-only")
         self.assertFalse(opened.get("interaction_at"))
         self.assertTrue(opened.get("date") and opened.get("time"))

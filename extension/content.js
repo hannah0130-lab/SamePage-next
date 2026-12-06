@@ -13,9 +13,11 @@
     article: null,
     selection: "",
     selectionSource: "",
+    quote: null,
     paragraph: null,
     messages: [],
     session: "",
+    sessionArticleId: "",
     sending: false,
     tab: "chat",
   };
@@ -141,6 +143,7 @@
       .context[hidden] { display: none; }
       .context strong { flex: none; margin-inline-start: 9px; color: var(--companion-blue); }
       .context span { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+      .context [data-clear-quote] { flex: none; margin-inline-start: auto; }
       form { padding: 8px 14px 14px; border-top: 0; background: var(--companion-white); }
       .compose-box {
         min-height: 44px; padding: 6px 6px 6px 14px; border: 1px solid var(--companion-line);
@@ -186,7 +189,7 @@
             <button class="jump" type="button" data-jump="tour">完整引导</button>
           </div>
           <form>
-            <div class="context" hidden><strong>已选中</strong><span></span></div>
+            <div class="context" hidden><strong>已选中</strong><span></span><button type="button" class="jump" data-clear-quote>取消引用</button></div>
             <div class="compose-box">
               <div class="composer">
                 <textarea aria-label="给书友发送消息" placeholder="说说你读到这里的感觉…"></textarea>
@@ -366,7 +369,7 @@
       if (card) return card;
       const linked = [...document.querySelectorAll("a[href*='/answer/']")].find((link) => link.href.includes(`/answer/${answerId}`));
       const linkedCard = linked?.closest(".AnswerItem");
-      if (linkedCard) return linkedCard;
+      return linkedCard || null;
     }
     const cards = document.querySelectorAll(".AnswerItem");
     let best = null;
@@ -438,7 +441,7 @@
       bubble.className = "bubble";
       bubble.textContent = item.text;
       row.append(bubble);
-      if (!item.guide && (item.role === "user" || item.role === "assistant")) {
+      if (item.id && (item.role === "user" || item.role === "assistant")) {
         const save = document.createElement("button");
         save.type = "button";
         save.className = "save";
@@ -457,6 +460,14 @@
     quoteNode.textContent = state.selection
       ? `${state.paragraph ? `第 ${state.paragraph} 段` : state.selectionSource} · “${state.selection}”` : "";
     quoteNode.title = state.selection;
+  }
+
+  function clearSelection() {
+    state.selection = "";
+    state.selectionSource = "";
+    state.quote = null;
+    state.paragraph = null;
+    showContext();
   }
 
   function openPanel() {
@@ -563,7 +574,7 @@
   }
 
   async function adoptArticle(article) {
-    const changed = state.article?.id !== article.id;
+    const changed = state.sessionArticleId !== article.id;
     state.article = article;
     if (!changed) {
       if (!state.messages.length) {
@@ -572,22 +583,36 @@
       }
       return;
     }
-    state.selection = "";
-    state.selectionSource = "";
-    state.paragraph = null;
-    showContext();
-    state.session = `reading-${article.id}`;
+    clearSelection();
+    const session = readingSession(article.id);
+    state.session = session;
+    state.sessionArticleId = article.id;
     try {
-      const loaded = await api(`/api/messages?content_id=${encodeURIComponent(article.id)}`);
+      const params = new URLSearchParams({ content_id: article.id, session_id: session });
+      const loaded = await api(`/api/messages?${params}`);
+      if (state.session !== session) return;
       const rows = loaded?.ok ? loaded.data?.messages || [] : [];
       state.messages = rows
+        .filter((item) => item.session_id === session)
         .map((item) => ({ id: item.id, role: item.role, text: item.content || item.text || "" }))
         .filter((item) => item.text);
     } catch {
+      if (state.session !== session) return;
       state.messages = [];
     }
     ensureGuideMessage(article);
     renderMessages();
+  }
+
+  function readingSession(articleId) {
+    const key = `samepage-live-session-${articleId}`;
+    const next = `reading-${articleId}-${crypto.randomUUID()}`;
+    try {
+      const existing = sessionStorage.getItem(key);
+      if (existing) return existing;
+      sessionStorage.setItem(key, next);
+    } catch { /* Keep an in-memory session when session storage is unavailable. */ }
+    return next;
   }
 
   async function syncArticle() {
@@ -612,9 +637,11 @@
     }
     try {
       await publishReading(article);
+      if (pageIdentity()?.id !== article.id) return;
       await adoptArticle(article);
       restoreHighlights(article.bodyNode);
     } catch (error) {
+      if (pageIdentity()?.id !== article.id) return;
       state.article = article;
       ensureGuideMessage(article);
       renderMessages();
@@ -630,13 +657,13 @@
     return [...body.querySelectorAll("p, li, blockquote, h2")].indexOf(block) + 1;
   }
 
-  function highlightKey() {
-    return `samepage-live-highlights-${state.article?.id || "page"}`;
+  function highlightKey(articleId = state.article?.id) {
+    return `samepage-live-highlights-${articleId || "page"}`;
   }
 
-  function savedHighlights() {
+  function savedHighlights(articleId) {
     try {
-      const entries = JSON.parse(sessionStorage.getItem(highlightKey()) || "[]");
+      const entries = JSON.parse(sessionStorage.getItem(highlightKey(articleId)) || "[]");
       return Array.isArray(entries) ? entries : [];
     } catch { return []; }
   }
@@ -644,6 +671,27 @@
   function sameHighlight(left, right) {
     return left === right || (typeof left === "object" && typeof right === "object"
       && left?.text && left.text === right?.text && left.start === right.start);
+  }
+
+  function selectedQuote(article, range, source, sourceBody) {
+    const body = source === "问题内容" && article.type === "知乎问题" ? sourceBody : article.bodyNode;
+    if (!body || !["正文", "问题内容"].includes(source)
+      || !body.contains(range.startContainer) || !body.contains(range.endContainer)) return null;
+    // Answers shown on a question feed have their own permalinks; their offsets
+    // do not identify a position in the question's source text.
+    if (article.type === "知乎问题" && source !== "问题内容") return null;
+    const rawText = range.toString();
+    const text = rawText.trim();
+    if (!text || text.length > 3000) return null;
+    const prefix = document.createRange();
+    prefix.selectNodeContents(body);
+    prefix.setEnd(range.startContainer, range.startOffset);
+    const start = prefix.toString().length;
+    const anchorOffset = start + rawText.length - rawText.trimStart().length;
+    const saved = savedHighlights(article.id).find((entry) => entry?.noteId && (
+      (entry.start === start && entry.text === rawText) || (entry.start === anchorOffset && entry.text === text)
+    ));
+    return { text, anchorOffset, ...(saved ? { noteId: saved.noteId } : {}) };
   }
 
   function restoredRange(body, start, end) {
@@ -756,12 +804,14 @@
     if (!hoveredMark || !markedRanges.has(hoveredMark)) return;
     const entry = markedRanges.get(hoveredMark);
     const range = hoveredMark;
+    let retainedQuote = false;
     if (entry?.noteId) {
       const result = await api(`/api/highlights/${encodeURIComponent(entry.noteId)}`, "DELETE");
       if (!result?.ok || result.data?.deleted !== true) {
         toast(result?.error || result.data?.message || "摘录没有删除，高亮仍保留");
         return;
       }
+      retainedQuote = !!result.data.quote_retained;
     }
     if (entry) {
       const kept = savedHighlights().filter(item => !sameHighlight(item, entry));
@@ -770,7 +820,8 @@
     highlights.delete(range);
     markedRanges.delete(range);
     hideRemoveMark();
-    toast(entry?.noteId ? "已清除高亮，对应摘录也已删除" : "这处高亮没有关联摘录，只去掉了颜色");
+    if (retainedQuote) toast("已清除高亮，已用于对话的引用仍保留");
+    else toast(entry?.noteId ? "已清除高亮，对应摘录也已删除" : "这处高亮没有关联摘录，只去掉了颜色");
   }
 
   async function applyMark() {
@@ -778,11 +829,14 @@
     const found = readingSelection(window.getSelection());
     if (!found) return;
     const { text, article, range, selection, source } = found;
-    state.article = article;
+    const markedRange = range.cloneRange();
+    if (state.sessionArticleId !== article.id) await adoptArticle(article);
+    if (pageIdentity()?.id !== article.id || !markedRange.startContainer.isConnected) return;
     state.selection = text;
     state.selectionSource = source;
+    const quote = selectedQuote(article, markedRange, source, found.sourceBody);
+    state.quote = quote && { articleId: article.id, ...quote };
     state.paragraph = source === "正文" ? paragraphIndex(article.bodyNode, selection.anchorNode) : null;
-    const markedRange = range.cloneRange();
     selection.removeAllRanges();
     showContext();
     ensureGuideMessage(article);
@@ -791,13 +845,14 @@
     try {
       await publishReading(article);
       const result = await api("/api/notes", "POST", {
-        text,
+        text: quote?.text || text,
         article: article.id,
         content_id: article.content_id,
         content_title: article.title,
         content_url: article.url,
         record_mode: "highlight",
         is_demo: false,
+        anchor_offset: quote?.anchorOffset,
       });
       if (!result?.ok) throw new Error(result?.error || "标记没有写入");
       if (pageIdentity()?.id !== article.id) {
@@ -805,6 +860,8 @@
         return;
       }
       const saved = result.data || {};
+      if (state.quote?.articleId === article.id && state.quote.text === quote?.text
+        && state.quote.anchorOffset === quote?.anchorOffset && saved.note_id) state.quote.noteId = saved.note_id;
       addHighlight(markedRange, source === "正文" ? article.bodyNode : null, { noteId: saved.note_id || "", highlightId: saved.highlight_id || "" });
       toast("已标出，并记入随记");
     } catch (error) {
@@ -955,6 +1012,10 @@
   }
   setInterval(scheduleCornerRelayout, 2000);
   launcher.addEventListener("click", openPanel);
+  contextNode.querySelector("[data-clear-quote]").addEventListener("click", () => {
+    window.getSelection()?.removeAllRanges();
+    clearSelection();
+  });
   shadow.querySelector(".close").addEventListener("click", closePanel);
   for (const button of tabButtons) {
     button.addEventListener("click", () => setTab(button.dataset.tab));
@@ -980,7 +1041,8 @@
     event.preventDefault();
     const text = input.value.trim();
     const article = state.article;
-    if (!text || state.sending || !article) return;
+    if (!text || state.sending || !article || pageIdentity()?.id !== article.id || state.sessionArticleId !== article.id) return;
+    const quote = state.quote?.articleId === article.id ? state.quote : null;
     state.sending = true;
     send.disabled = true;
     input.value = "";
@@ -1003,6 +1065,7 @@
           selection_source: state.selectionSource,
           paragraph_index: state.paragraph,
           is_demo: false,
+          ...(quote && { quote }),
         },
       });
       if (!result?.ok) throw new Error(result?.error || "书友没有返回内容。");
@@ -1062,7 +1125,7 @@
     const start = quoteSource(range.startContainer, article);
     const end = quoteSource(range.endContainer, article);
     if (!start || start.body !== end?.body) return null;
-    return { selection, range, text, article, source: start.source };
+    return { selection, range, text, article, source: start.source, sourceBody: start.body };
   }
 
   function showMarkForSelection() {
@@ -1071,15 +1134,14 @@
     if (!found) {
       markButton.hidden = true;
       if (selection && !selection.isCollapsed && state.selection) {
-        state.selection = "";
-        state.selectionSource = "";
-        state.paragraph = null;
-        showContext();
+        clearSelection();
       }
       return;
     }
     state.selection = found.text;
     state.selectionSource = found.source;
+    const quote = selectedQuote(found.article, found.range, found.source, found.sourceBody);
+    state.quote = quote && { articleId: found.article.id, ...quote };
     state.paragraph = found.source === "正文" ? paragraphIndex(found.article.bodyNode, selection.anchorNode) : null;
     showContext();
     hideRemoveMark();

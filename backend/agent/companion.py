@@ -473,12 +473,15 @@ def handle_chat(user_id, data):
     if not text:
         return 400, {"error": "请输入一句话"}
     web_search = data.get("web_search") is True
-    context = reading_context(data.get("context"))
+    raw_context = data.get("context")
+    context = reading_context(raw_context)
     session_id = str(data.get("session_id") or context["content_id"] or "session-" + uuid.uuid4().hex[:8])[:180]
     intents = classify(text)
     preferences = store.preferences(user_id)
     preferences, preference_updates = apply_explicit_preferences(user_id, text, preferences)
-    user_message = store.add_message(user_id, "user", text, session_id, context["content_id"])
+    quote = raw_context.get("quote") if isinstance(raw_context, dict) else None
+    user_message = store.add_message(user_id, "user", text, session_id, context["content_id"],
+                                     quote=quote, article=context)
     previous = store.recent_messages(user_id, session_id, exclude=user_message)
     plan = plan_notes(text, previous, context["selected_text"])
     intents, intent_source = interpret_intent(text, intents, previous)

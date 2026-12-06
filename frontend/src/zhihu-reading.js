@@ -240,9 +240,9 @@ function collapsedChatList(messages, label) {
 }
 
 function browseNotesMarkup(notes) {
-  const highlights = (notes || []).filter((note) => note.record_mode === 'highlight');
+  const highlights = (notes || []).filter((note) => ['highlight', 'quote'].includes(note.record_mode));
   const markHTML = highlights.length
-    ? highlights.map((note) => (typeof excerptAnchor === 'function' ? excerptAnchor(note) : `<button class="mark-excerpt" type="button" data-action="open-excerpt-chat" data-note-id="${esc(note.id)}"><span class="meta">摘录</span><p>${esc(note.original_text || note.text || '')}</p></button>`)).join('')
+    ? highlights.map((note) => (typeof excerptAnchor === 'function' ? excerptAnchor(note) : `<div class="mark-excerpt"><span class="meta">摘录</span><p>${esc(note.original_text || note.text || '')}</p></div>`)).join('')
     : '<p class="muted">还没有基于原文的摘录。在文章里选中文字，点「标记」。</p>';
   return `<div class="detail-section"><h3>原文标记 · ${highlights.length}</h3>${markHTML}</div>`;
 }

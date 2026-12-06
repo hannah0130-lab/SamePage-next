@@ -216,7 +216,7 @@
     if (step === 1) return document.querySelector('.nav[data-view="history"]');
     if (step === 2) {
       if (currentView() !== 'history') return document.querySelector('.nav[data-view="history"]');
-      return document.querySelector('.browse-content .item') || document.querySelector('.browse-content h1');
+      return document.querySelector('.browse-content .archive-title, .browse-content .item') || document.querySelector('.browse-content h1');
     }
     if (step === 3) return document.querySelector('.nav[data-view="library"]');
     if (step === 4) {
@@ -463,9 +463,9 @@
     const save = event.target.closest('[data-action="save"]');
     const original = event.target.closest('[data-action="toggle-source"], [data-action="preview-excerpt"], [data-action="open-source"]');
     const companion = event.target.closest('[data-action="mode-note"], [data-action="return-article"]');
-    const browseItem = event.target.closest('.browse-content .item');
+    const browseItem = event.target.closest('.browse-content .archive-title, .browse-content .item');
     const brand = event.target.closest('.brand, .nav-label');
-    const noteChoice = event.target.closest('[data-material], [data-note], .note-choice');
+    const noteChoice = event.target.closest('[data-archive-select], [data-material], [data-note], .note-choice');
 
     if (state.step === 0 && (brand || historyNav || libraryNav)) { advance(); return; }
     if (state.step === 1 && historyNav) { advance(); return; }

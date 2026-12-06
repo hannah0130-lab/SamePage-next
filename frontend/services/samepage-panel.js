@@ -35,7 +35,7 @@
       sessionStorage.setItem(sessionKey, sessionId);
     }
   } catch { sessionId = `reading-${articleId}`; }
-  const state = { tab: 'chat', library: null, query: '', selection: '', paragraph: null, session: sessionId, messages: [], webSearch: false, searchReturnToChat: false };
+  const state = { tab: 'chat', library: null, query: '', selection: '', quote: null, paragraph: null, session: sessionId, messages: [], webSearch: false, searchReturnToChat: false };
   let highlighterActive = false;
 
   const el = (tag, cls, text) => {
@@ -214,6 +214,7 @@
           webSearch: item.webSearch || null,
         })),
         selection: state.selection || '',
+        quote: state.quote,
         paragraph: state.paragraph,
         session: state.session,
       }));
@@ -242,6 +243,7 @@
         tab: state.tab === 'journal' ? 'chat' : state.tab,
       },
       selectedText: state.selection || '',
+      quote: state.quote,
       paragraph: state.paragraph,
       highlights: readHighlights(),
       restoreCompanion: false,
@@ -298,7 +300,7 @@
       });
       row.append(sourceBox);
     }
-    if (item.role === 'user' || item.role === 'assistant') {
+    if (hasArticle && item.id && (item.role === 'user' || item.role === 'assistant')) {
       const save = button(item.saved ? '已记下' : '记下来', 'sp-note-action', async () => {
         save.disabled = true;
         try {
@@ -310,11 +312,30 @@
           guideEvent('note-saved', { role: item.role, content_id: article.content_id });
         } catch (error) { save.disabled = false; toast(error.message); }
       });
-      save.disabled = !!item.saved || (item.role === 'user' && !item.id);
+      save.disabled = !!item.saved;
       if (item.role === 'assistant') save.setAttribute('aria-label', '将这条书友回复保存到随记');
       row.append(save);
     }
     mount.append(row);
+  }
+
+  function showChatContext(context = body.querySelector('.sp-context')) {
+    if (!context) return;
+    if (!state.selection) {
+      context.textContent = '选中文章中的一句话，书友会带着这段上下文交流';
+      return;
+    }
+    const clear = button('取消引用', 'sp-note-action', () => {
+      window.getSelection()?.removeAllRanges();
+      pendingRange = null;
+      markButton.hidden = true;
+      state.selection = '';
+      state.quote = null;
+      state.paragraph = null;
+      persistCompanion();
+      showChatContext(context);
+    });
+    context.replaceChildren(el('strong', '', `已选中第 ${state.paragraph || '—'} 段`), ` · ${state.selection.slice(0, 42)} `, clear);
   }
 
   function renderChat() {
@@ -323,9 +344,7 @@
     const messages = el('div', 'sp-messages');
     state.messages.forEach((item) => renderMessage(item, messages));
     const context = el('div', 'sp-context');
-    context.innerHTML = state.selection
-      ? `<strong>已选中第 ${state.paragraph || '—'} 段</strong> · ${state.selection.slice(0, 42)}`
-      : '选中文章中的一句话，书友会带着这段上下文交流';
+    showChatContext(context);
     const compose = el('form', 'sp-compose');
     const input = el('textarea');
     input.placeholder = '说说你读到这里的感觉…';
@@ -362,10 +381,12 @@
       });
       const removed = new Set();
       let failed = 0;
+      let retainedQuote = false;
       for (const [id, group] of groups) {
         try {
           const data = await request(`/api/highlights/${encodeURIComponent(id)}`, { method: 'DELETE' });
           if (!data.deleted) { failed += 1; continue; }
+          retainedQuote ||= !!data.quote_retained;
           group.forEach(unwrapMark);
           removed.add(id);
         } catch (error) {
@@ -380,6 +401,7 @@
       const kept = readHighlights().filter((item) => item && typeof item === 'object' && item.noteId && !removed.has(item.noteId));
       try { sessionStorage.setItem(highlightKey, JSON.stringify(kept)); } catch { /* The remaining marks stay on the page. */ }
       if (failed) toast('有摘录没有删除，对应高亮仍留在原文上');
+      else if (retainedQuote) toast('已清除高亮，已用于对话的引用仍保留');
       else if (loose.length) toast(groups.size ? '已删除关联摘录。没有编号的旧高亮只去掉了颜色' : '这些高亮没有关联摘录，只去掉了颜色');
       else toast('已清除高亮，对应摘录也已删除');
     });
@@ -414,7 +436,7 @@
       try {
         const data = await request('/api/chat', {
           method: 'POST', headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ text, web_search: useWebSearch, session_id: state.session, context: { ...article, selected_text: state.selection, paragraph_index: state.paragraph } }),
+          body: JSON.stringify({ text, web_search: useWebSearch, session_id: state.session, context: { ...article, selected_text: state.selection, paragraph_index: state.paragraph, ...(state.quote && { quote: state.quote }) } }),
         });
         user.id = data.user?.id || '';
         if (data.save_note) user.saved = true;
@@ -925,7 +947,10 @@
   document.body.append(markButton);
 
   function readHighlights() {
-    try { return JSON.parse(sessionStorage.getItem(highlightKey) || '[]'); } catch { return []; }
+    try {
+      const entries = JSON.parse(sessionStorage.getItem(highlightKey) || '[]');
+      return Array.isArray(entries) ? entries : [];
+    } catch { return []; }
   }
   function unwrapMark(mark) {
     const text = mark.textContent || '';
@@ -936,6 +961,19 @@
     before.selectNodeContents(root);
     before.setEnd(range.startContainer, range.startOffset);
     return before.toString().length;
+  }
+  function quoteAtRange(range) {
+    if (!range || !bodyNode.contains(range.startContainer) || !bodyNode.contains(range.endContainer)) return null;
+    const rawText = range.toString();
+    const text = rawText.trim();
+    if (!text || text.length > 3000) return null;
+    const start = textOffset(bodyNode, range);
+    const anchorOffset = start + rawText.length - rawText.trimStart().length;
+    const stored = readHighlights().find((entry) => entry?.noteId && (
+      (entry.offset === anchorOffset && entry.text === text)
+      || (entry.offset === start && entry.text === rawText.replace(/\s+/g, ' ').trim())
+    ));
+    return { text, anchorOffset, ...(stored ? { noteId: stored.noteId } : {}) };
   }
   function rangeFromOffset(root, offset, length) {
     const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
@@ -1022,32 +1060,33 @@
   }
   async function applyMark() {
     const range = pendingRange?.cloneRange();
-    const text = range?.toString().replace(/\s+/g, ' ').trim().slice(0, 3000) || '';
-    if (!text || !range) return;
+    const quote = quoteAtRange(range);
+    if (!quote) return;
+    const { text, anchorOffset: offset } = quote;
     if ([...bodyNode.querySelectorAll('mark.sp-reader-highlight')].some((mark) => range.intersectsNode(mark))) {
       toast('这处文字已经标过了');
       return;
     }
-    const offset = textOffset(bodyNode, range);
-    const created = wrapRange(range);
+    const exactRange = rangeFromOffset(bodyNode, offset, text.length);
+    if (!exactRange) return;
+    const created = wrapRange(exactRange);
     if (!created.length) return;
     state.selection = text;
+    state.quote = quote;
     markButton.hidden = true;
     window.getSelection()?.removeAllRanges();
     pendingRange = null;
     const wasOpen = side.classList.contains('sp-open');
     openPanel();
     if (!wasOpen) setTab('chat');
-    else if (state.tab === 'chat') {
-      const context = body.querySelector('.sp-context');
-      if (context) context.innerHTML = `<strong>已选中第 ${state.paragraph || '—'} 段</strong> · ${text.slice(0, 42)}`;
-    }
+    else if (state.tab === 'chat') showChatContext();
     try {
       const saved = await request('/api/notes', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ text, content_id: article.content_id, article: article.id, content_title: article.title, content_url: article.url, record_mode: 'highlight', is_demo: true, anchor_offset: offset }),
       });
       tagMarks(created, { noteId: saved.note_id, highlightId: saved.highlight_id });
+      quote.noteId = saved.note_id;
       const stored = readHighlights().filter((item) => !(item && item.noteId === saved.note_id));
       stored.push({ noteId: saved.note_id, highlightId: saved.highlight_id || '', text, offset });
       sessionStorage.setItem(highlightKey, JSON.stringify(stored.slice(-40)));
@@ -1066,13 +1105,13 @@
     document.addEventListener('selectionchange', () => {
       const selection = getSelection();
       const text = selection?.toString().trim();
-      if (!text || !bodyNode.contains(selection.anchorNode)) return;
+      if (!text || selection.rangeCount !== 1 || !bodyNode.contains(selection.anchorNode) || !bodyNode.contains(selection.focusNode)) return;
       state.selection = text.slice(0, 3000);
+      state.quote = quoteAtRange(selection.getRangeAt(0));
       const parent = selection.anchorNode.nodeType === 1 ? selection.anchorNode : selection.anchorNode.parentElement;
       const paragraph = parent?.closest('p,li,blockquote,h2');
       state.paragraph = paragraph ? [...bodyNode.querySelectorAll('p,li,blockquote,h2')].indexOf(paragraph) + 1 : null;
-      const context = body.querySelector('.sp-context');
-      if (state.tab === 'chat' && context) context.innerHTML = `<strong>已选中第 ${state.paragraph || '—'} 段</strong> · ${state.selection.slice(0, 42)}`;
+      if (state.tab === 'chat') showChatContext();
     });
     document.addEventListener('mouseup', () => {
       const selection = window.getSelection();
@@ -1095,6 +1134,7 @@
     if (savedCompanion?.messages?.length) {
       state.messages = savedCompanion.messages;
       state.selection = savedCompanion.selection || '';
+      state.quote = validStoredQuote(savedCompanion.quote);
       state.paragraph = savedCompanion.paragraph ?? null;
       if (savedCompanion.session) state.session = savedCompanion.session;
     } else addMessage('assistant', `我们现在一起看《${article.title}》。选中一句话，点「高亮并记下」，原文会涂黄并记入随记。`);
@@ -1148,23 +1188,10 @@
   }
   if (new URLSearchParams(location.search).get('companion') === '1') openPanel();
 
-  function restoreSelectedText(text) {
-    if (!hasArticle || !bodyNode || !text) return;
-    const needle = text.slice(0, 80);
-    const walker = document.createTreeWalker(bodyNode, NodeFilter.SHOW_TEXT);
-    let node;
-    while ((node = walker.nextNode())) {
-      const index = node.textContent.indexOf(needle);
-      if (index < 0) continue;
-      const range = document.createRange();
-      range.setStart(node, index);
-      range.setEnd(node, Math.min(node.textContent.length, index + text.length));
-      const selection = window.getSelection();
-      selection.removeAllRanges();
-      selection.addRange(range);
-      state.selection = text;
-      break;
-    }
+  function validStoredQuote(quote) {
+    if (!quote || typeof quote.text !== 'string' || !Number.isInteger(quote.anchorOffset)) return null;
+    const range = rangeFromOffset(bodyNode, quote.anchorOffset, quote.text.length);
+    return range?.toString() === quote.text ? quote : null;
   }
 
   function resetExpandedPanel(panelState) {
@@ -1187,14 +1214,21 @@
   if (hasArticle && arrival?.restoreCompanion && arrival.articleId === articleId) {
     resetExpandedPanel(arrival.companionPanelState);
     if (arrival.selectedText) state.selection = arrival.selectedText;
+    state.quote = validStoredQuote(arrival.quote);
     if (arrival.paragraph) state.paragraph = arrival.paragraph;
     if (arrival.companionPanelState?.open !== false) openPanel();
     if (arrival.companionPanelState?.tab) setTab(arrival.companionPanelState.tab);
     window.requestAnimationFrame(() => {
       window.scrollTo(0, arrival.articleScrollPosition || 0);
-      restoreSelectedText(state.selection);
-      const context = body.querySelector('.sp-context');
-      if (state.tab === 'chat' && context && state.selection) context.innerHTML = `<strong>已选中第 ${state.paragraph || '—'} 段</strong> · ${state.selection.slice(0, 42)}`;
+      if (state.quote) {
+        const selection = window.getSelection();
+        const range = rangeFromOffset(bodyNode, state.quote.anchorOffset, state.quote.text.length);
+        if (selection && range) {
+          selection.removeAllRanges();
+          selection.addRange(range);
+        }
+      }
+      if (state.tab === 'chat') showChatContext();
     });
     arrival.restoreCompanion = false;
     try { sessionStorage.setItem('samepage-handoff', JSON.stringify(arrival)); } catch { /* The restored page is already visible. */ }

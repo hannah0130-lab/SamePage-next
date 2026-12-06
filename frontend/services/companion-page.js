@@ -23,6 +23,7 @@ function renderCompanion() {
         <header class="companion-chat-head"><div><h2>书友</h2><p id="companion-status" class="muted">围绕当前阅读交流</p></div><button class="plain" type="button" id="companion-debug-toggle">调试信息</button></header>
         <pre id="companion-debug" class="companion-debug hidden">等待输入</pre>
         <div id="companion-messages" class="companion-messages"></div>
+        <div id="companion-quote" class="muted" hidden><span></span> <button class="plain" type="button">取消引用</button></div>
         <form id="companion-form" class="companion-form">
           <textarea id="companion-input" rows="2" placeholder="说说你读到这里的感觉…"></textarea>
           <button class="primary" type="submit">发送</button>
@@ -56,6 +57,7 @@ const DEMO_STORY = {
 let companionArticle = null;
 let companionSession = '';
 let companionSelection = '';
+let companionQuote = null;
 let companionParagraph = '';
 let companionSending = false;
 
@@ -70,6 +72,13 @@ function bindCompanion() {
   document.getElementById('companion-debug-toggle').onclick = () => document.getElementById('companion-debug').classList.toggle('hidden');
   document.getElementById('companion-search-form').onsubmit = searchCompanion;
   document.getElementById('companion-form').onsubmit = (event) => { event.preventDefault(); sendCompanion(document.getElementById('companion-input').value); };
+  document.querySelector('#companion-quote button').onclick = () => {
+    window.getSelection()?.removeAllRanges();
+    companionSelection = '';
+    companionQuote = null;
+    companionParagraph = '';
+    showCompanionQuote();
+  };
   document.getElementById('companion-input').addEventListener('keydown', (event) => {
     if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
       event.preventDefault();
@@ -80,11 +89,25 @@ function bindCompanion() {
     const selection = window.getSelection();
     const text = selection?.toString().trim();
     const body = document.getElementById('companion-body');
-    if (text && body && body.contains(selection.anchorNode)) {
-      companionSelection = text;
+    if (text && body && selection.rangeCount === 1 && body.contains(selection.anchorNode) && body.contains(selection.focusNode)) {
+      const range = selection.getRangeAt(0);
+      const start = range.startContainer.parentElement?.closest('p');
+      const end = range.endContainer.parentElement?.closest('p');
+      if (!start || !end || !body.contains(start) || !body.contains(end)) return;
+      companionSelection = text.slice(0, 3000);
+      // The live content in this view is a search summary, labelled separately from the original article.
+      companionQuote = null;
+      if (companionArticle?.isDemo && text.length <= 3000) {
+        const prefix = document.createRange();
+        prefix.selectNodeContents(body);
+        prefix.setEnd(range.startContainer, range.startOffset);
+        const rawText = range.toString();
+        companionQuote = { text, anchorOffset: prefix.toString().length + rawText.length - rawText.trimStart().length };
+      }
       const node = selection.anchorNode.nodeType === 1 ? selection.anchorNode : selection.anchorNode.parentElement;
       const paragraph = node?.closest?.('p');
       companionParagraph = paragraph ? String([...body.querySelectorAll('p')].indexOf(paragraph) + 1) : '';
+      showCompanionQuote();
     }
   });
   const saved = sessionStorage.getItem('samepage-companion-article');
@@ -98,11 +121,19 @@ function bindCompanion() {
   }).catch(() => {});
 }
 
+function showCompanionQuote() {
+  const preview = document.getElementById('companion-quote');
+  preview.hidden = !companionSelection;
+  preview.querySelector('span').textContent = companionSelection ? `已选中：${companionSelection.slice(0, 42)}` : '';
+}
+
 async function openCompanionArticle(article, record = true) {
   companionArticle = article;
   companionSession = article.session_id || `article-${article.id}-${Date.now().toString(36)}`;
   companionSelection = '';
+  companionQuote = null;
   companionParagraph = '';
+  showCompanionQuote();
   sessionStorage.setItem('samepage-companion-article', JSON.stringify(article));
   document.getElementById('companion-title').textContent = article.title;
   document.getElementById('companion-meta').textContent = [article.author, article.isDemo ? '演示内容 · 非实时知乎' : '知乎搜索摘要'].filter(Boolean).join(' · ');
@@ -180,7 +211,8 @@ function addCompanionBubble(role, text, id) {
   const row = document.createElement('article');
   row.className = `companion-msg ${role}`;
   row._sourceArticle = companionArticle;
-  row.innerHTML = `<div>${companionText(text)}</div>${role === 'user' ? '<button type="button" class="plain">记下来</button>' : ''}`;
+  const canSave = companionArticle && (role === 'user' || (role === 'assistant' && id));
+  row.innerHTML = `<div>${companionText(text)}</div>${canSave ? '<button type="button" class="plain">记下来</button>' : ''}`;
   const saveButton = row.querySelector('button');
   if (saveButton) {
     saveButton.dataset.sourceMessageId = id || '';
@@ -192,6 +224,7 @@ function addCompanionBubble(role, text, id) {
 }
 
 async function saveCompanionNote(text, id, button, article = companionArticle) {
+  if (!article) return;
   if (button) button.disabled = true;
   try {
     const payload = {
@@ -233,19 +266,21 @@ async function sendCompanion(text) {
       context: companionArticle ? {
         title: companionArticle.title, author: companionArticle.author || '', excerpt: companionArticle.excerpt || '',
         content_id: companionArticle.content_id || companionArticle.id, url: companionArticle.url || '', selected_text: companionSelection,
-        paragraph_index: companionParagraph, is_demo: !!companionArticle.isDemo
+        paragraph_index: companionParagraph, is_demo: !!companionArticle.isDemo,
+        ...(companionQuote && { quote: companionQuote })
       } : {}
     })});
     const data = await response.json();
-    if (data.user?.id) userSaveButton.dataset.sourceMessageId = data.user.id;
-    if (userSaveButton) userSaveButton.disabled = false;
+    if (userSaveButton && data.user?.id) {
+      userSaveButton.dataset.sourceMessageId = data.user.id;
+      userSaveButton.disabled = false;
+    }
     if (requestSession !== companionSession) return;
-    addCompanionBubble('assistant', data.assistant?.content || data.message || data.error || '发送失败');
+    addCompanionBubble('assistant', data.assistant?.content || data.message || data.error || '发送失败', data.assistant?.id);
     const debug = document.getElementById('companion-debug');
     if (debug && data.decision) debug.textContent = JSON.stringify(data.decision, null, 2);
     if (response.ok && data.save_note && window.toast) window.toast('已存入随记，日记库可以看到');
   } catch {
-    if (userSaveButton) userSaveButton.disabled = false;
     addCompanionBubble('assistant', '暂时无法发送，请检查本地服务后重试。');
   } finally {
     companionSending = false;
