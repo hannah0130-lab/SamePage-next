@@ -106,3 +106,20 @@ CREATE INDEX IF NOT EXISTS messages_by_session ON messages(user_id, session_id, 
 CREATE INDEX IF NOT EXISTS notes_by_user ON notes(user_id, created_at);
 CREATE INDEX IF NOT EXISTS history_by_user ON reading_history(user_id, opened_at);
 CREATE INDEX IF NOT EXISTS journals_by_user ON journals(user_id, entry_date);
+
+CREATE TABLE IF NOT EXISTS article_notes(
+  user_id TEXT NOT NULL,
+  content_id TEXT NOT NULL,
+  revision TEXT NOT NULL,
+  due REAL NOT NULL,
+  status TEXT NOT NULL,
+  summary TEXT,
+  source_messages TEXT DEFAULT '[]',
+  generated_at TEXT,
+  PRIMARY KEY (user_id, content_id)
+);
+
+CREATE TABLE IF NOT EXISTS reader_model_keys(
+  user_id TEXT PRIMARY KEY,
+  api_key TEXT NOT NULL
+);

@@ -61,7 +61,25 @@ function refreshSharedLibrary() {
       notes: [...library.notes, ...legacyConversationNotes],
     };
     writeLibraryState(data);
+    scheduleArticleNoteRefresh();
   });
+}
+
+let articleNoteRefresh;
+function scheduleArticleNoteRefresh() {
+  clearTimeout(articleNoteRefresh);
+  if (!['library', 'history'].includes(view) ||
+      !data.articles.some(article => ['pending', 'running'].includes(article.articleNote?.status))) return;
+  articleNoteRefresh = setTimeout(async () => {
+    const activeView = view;
+    if (!['library', 'history'].includes(activeView)) return;
+    try {
+      await refreshSharedLibrary();
+      if (view === activeView && !modal && !librarySaving) render();
+    } catch {
+      scheduleArticleNoteRefresh();
+    }
+  }, 8000);
 }
 
 let librarySaving = false;
@@ -147,7 +165,11 @@ if (reset) {
   };
 }
 
-refreshSharedLibrary().catch(() => toast('暂时无法同步记录，请稍后重试。')).finally(() => {
+const arrivingFromArticle = new URLSearchParams(location.search).get('article_note');
+const prepareArticleNote = arrivingFromArticle
+  ? libraryRequest('/api/article-notes/queue', 'POST', { articleId: arrivingFromArticle }).catch(() => {})
+  : Promise.resolve();
+prepareArticleNote.then(refreshSharedLibrary).catch(() => toast('暂时无法同步记录，请稍后重试。')).finally(() => {
   if (typeof renderCompanion === 'function' && view === 'companion') renderCompanion();
   else render();
 });

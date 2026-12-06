@@ -145,3 +145,10 @@ button.mark-excerpt:hover{background:#e7f1ff}
 .sp-diary-gate b{font-size:16px}
 .sp-diary-gate p{margin:0;color:#5c677a;line-height:1.6}
 .sp-diary-gate .sp-primary{justify-self:start;margin-top:4px}
+.sp-head{cursor:grab;touch-action:none;user-select:none}
+.sp-head button{cursor:pointer}
+.sp-floating-shell.sp-dragging,.sp-floating-shell.sp-dragging .sp-head{cursor:grabbing;transition:none}
+.sp-compose-tools a.sp-tool-button{text-decoration:none}
+.sp-mobile-launcher{touch-action:none}
+.sp-compose-tools .sp-journal-link{background:#056de8;border-color:#056de8;color:#fff}
+.sp-compose-tools .sp-journal-link:hover{background:#005dcc;border-color:#005dcc;color:#fff}

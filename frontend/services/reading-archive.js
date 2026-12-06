@@ -3,6 +3,19 @@ let archiveHistoryDate = '';
 const archiveArticleKey = article => String(article.contentId || article.content_id || article.id);
 const archiveQuote = note => ['highlight', 'quote'].includes(note.record_mode);
 const archiveNoteTime = note => note.date ? `${note.date}T${note.time || ''}|${note.createdAt || ''}` : note.createdAt || '';
+function archiveSummary(article, date = '') {
+  const note = article.articleNote;
+  if (!note) return null;
+  if (!date) return note;
+  const generated = note.generated_at && new Date(note.generated_at.replace(' ', 'T') + 'Z');
+  if (generated && !Number.isNaN(generated.valueOf())) {
+    const localDate = [generated.getFullYear(), generated.getMonth() + 1, generated.getDate()]
+      .map(part => String(part).padStart(2, '0')).join('-');
+    if (localDate <= date && note.summary) return note;
+  }
+  return null;
+}
+
 const archiveReadingTime = article => article.openedAt || (article.date ? `${article.date}T${article.time || ''}` : '');
 const archiveIsLegacyConversation = note => note.readingDetail?.kind === 'conversation' || String(note.id).startsWith('conversation-');
 
@@ -14,6 +27,9 @@ function archiveCatalog() {
   for (const article of ordered) {
     const key = archiveArticleKey(article);
     if (!articles.has(key)) articles.set(key, article);
+    else if (article.articleNote && !articles.get(key).articleNote) {
+      articles.set(key, { ...articles.get(key), articleNote: article.articleNote });
+    }
     for (const alias of [article.id, article.contentId, article.content_id]) {
       if (alias && !aliases.has(String(alias))) aliases.set(String(alias), key);
     }
@@ -82,11 +98,20 @@ function archiveNoteMessageLinks(note, sessions = null) {
     .map(message => ({ sessionId: session.sessionId, messageId: message.id, createdAt: message.createdAt })));
 }
 
+function archiveNoteType(note) {
+  if (!archiveQuote(note)) return '随记';
+  return note.quoteLinks?.length ? '原文引用' : '原文高亮';
+}
+
+function archiveMaterialType(note) {
+  return `<span class="archive-material-type">${esc(archiveNoteType(note))}</span>`;
+}
+
 function archiveNoteMarkup(note, key, sessions = null) {
   const quote = archiveQuote(note);
   const links = quote ? note.quoteLinks || [] : [];
   const hasSourceMessage = !quote && archiveNoteMessageLinks(note, sessions).length;
-  const label = quote ? (links.length ? '原文引用' : '原文高亮') : '随记';
+  const label = archiveNoteType(note);
   const time = [note.date ? dateText(note.date) : '', note.time].filter(Boolean).join(' ');
   return `<div class="archive-note${quote ? ' archive-quote' : ''}">
     <div><span class="archive-meta">${label}${time ? ` · ${esc(time)}` : ''}${demoRecordLabel(note)}</span>
@@ -103,6 +128,11 @@ function archiveCard(group, scope, aliases) {
   const stamp = scope === 'history' ? article : notes.at(-1);
   const stampText = [stamp?.date && dateText(stamp.date), stamp?.time].filter(Boolean).join(' ');
   const detailsKey = `${scope}:${key}`;
+  const summary = archiveSummary(article, scope === 'history' ? archiveHistoryDate : calendarDate);
+  const summaryHtml = summary?.summary
+    ? `<div class="archive-ai-note"><small>✦ 书友整理</small><p>${esc(summary.summary)}</p></div>`
+    : ['pending', 'running'].includes(summary?.status)
+      ? '<div class="archive-ai-note"><small>✦ 书友正在整理…</small></div>' : '';
   return `<article class="archive-article">
     <div class="archive-head"><div>
       <h3>${article.archiveOnly ? esc(article.title) : `<button type="button" class="archive-title" data-detail="article:${esc(article.id)}">${esc(article.title)}</button>`}</h3>
@@ -111,6 +141,7 @@ function archiveCard(group, scope, aliases) {
       ${originalControl(null, article)}
       ${sessions.length ? `<button type="button" class="archive-link" data-archive-chat="${esc(key)}">查看原对话</button>` : ''}
     </div></div>
+    ${summaryHtml}
     ${notes.length ? `<details class="archive-details" data-archive-expanded="${esc(detailsKey)}" ${archiveExpanded.get(detailsKey) === false ? '' : 'open'}>
       <summary>${count ? `原文引用 · ${count} 条` : '阅读随记'}${notes.length > count && count ? ` · 随记 ${notes.length - count} 条` : ''}</summary>
       <div class="archive-notes">${notes.map(note => archiveNoteMarkup(note, key, sessions)).join('')}</div>
@@ -136,14 +167,29 @@ function archiveEmpty(title, hint) {
 
 function renderArchivedLibrary(rows) {
   const catalog = archiveCatalog();
-  const notes = archiveGroups(rows.filter(row => row.kind === 'note'), false, catalog);
+  const noteRows = rows.filter(row => row.kind === 'note');
+  const notes = archiveGroups(noteRows, false, catalog);
+  const standaloneNotes = noteRows.filter(note =>
+    !archiveIsLegacyConversation(note) && !archiveArticleFor(note, catalog)
+  );
+  if (filter !== 'journal') {
+    const existing = new Set(notes.map(group => group.key));
+    for (const [key, article] of catalog.articles) {
+      const summary = archiveSummary(article, calendarDate);
+      if (existing.has(key) || (!summary?.summary && !['pending', 'running'].includes(summary?.status))) continue;
+      if (calendarDate && article.date !== calendarDate) continue;
+      if (!archiveSearch(null, article, query) && !String(summary.summary || '').toLowerCase().includes(query.trim().toLowerCase())) continue;
+      notes.push({ key, article, notes: [], stamp: archiveReadingTime(article) });
+    }
+  }
   const journals = rows.filter(row => row.kind === 'journal');
-  if (!notes.length && !journals.length) {
+  if (!notes.length && !standaloneNotes.length && !journals.length) {
     return archiveEmpty(calendarDate ? '这一天没有符合条件的记录' : filter === 'journal' ? '还没有日记' : '还没有符合条件的阅读随记',
       query || calendarDate ? '试试其他关键词，或切换筛选条件。' : '阅读时标记原文，或保存你想留下的对话片段。');
   }
   const records = [
     ...notes.map(group => ({ stamp: group.stamp, html: archiveCard(group, 'library', catalog.aliases) })),
+    ...standaloneNotes.map(note => ({ stamp: archiveNoteTime(note), html: entryRow(note) })),
     ...journals.map(journal => ({ stamp: `${journal.date}T${journal.time || ''}`, html: `<div class="archive-journal-date">${esc(dateText(journal.date))}</div>${entryRow(journal)}` })),
   ];
   return records.sort((a, b) => b.stamp.localeCompare(a.stamp)).map(record => record.html).join('');

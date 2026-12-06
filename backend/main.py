@@ -11,7 +11,7 @@ import secrets
 
 from backend.agent.companion import handle_chat
 from backend.agent.journal import CHAT_ERRORS, JOURNAL_ERRORS, edit_journal, generate_journal, iter_chat
-from backend.config import host, port, root, secret_path, test_model, zhihu_secret
+from backend.config import reader_deepseek_key, host, port, root, secret_path, test_model, zhihu_secret
 from backend.database.connection import init_db
 from backend.services import llm, store, suggest, zhihu
 
@@ -86,7 +86,7 @@ class Handler(BaseHTTPRequestHandler):
             prefs = store.preferences(user_id)
             self.send_json({
                 "preferences": prefs,
-                "model": {"configured": llm.configured(), "model": os.getenv("DEEPSEEK_MODEL", "deepseek-chat"), "test_mode": test_model()},
+                "model": {"configured": llm.configured() or bool(store.reader_model_key(user_id)), "model": os.getenv("DEEPSEEK_MODEL", "deepseek-chat"), "test_mode": test_model()},
                 "zhihu": {"configured": bool(zhihu_secret())},
             })
             return
@@ -118,6 +118,13 @@ class Handler(BaseHTTPRequestHandler):
         self._static(path)
 
     def do_POST(self):
+        token = reader_deepseek_key.set(store.reader_model_key(self.current_user()))
+        try:
+            self._handle_post()
+        finally:
+            reader_deepseek_key.reset(token)
+
+    def _handle_post(self):
         path = urlparse(self.path).path
         user_id = self.current_user()
         try:
@@ -127,6 +134,25 @@ class Handler(BaseHTTPRequestHandler):
             return
         except json.JSONDecodeError:
             self.send_json({"code": "invalid_request", "message": "请求格式有误。"}, 400)
+            return
+        if path == "/api/article-notes/queue":
+            from backend.services.article_notes import queue_existing
+
+            article_id = str(data.get("articleId") or "")[:180]
+            if article_id:
+                queue_existing(user_id, article_id)
+            self.send_json({"ok": True})
+            return
+        if path == "/api/reader/model-key":
+            if self.headers.get("Sec-Fetch-Site") not in (None, "same-origin") or self.headers.get_content_type() != "application/json":
+                self.send_json({"error": "请从书友偏好设置保存密钥。"}, 403)
+                return
+            key = data.get("key") if isinstance(data, dict) else None
+            if not isinstance(key, str) or not key.startswith("sk-") or not 8 <= len(key) <= 256 or any(ch.isspace() for ch in key):
+                self.send_json({"error": "请输入有效格式的 DeepSeek API 密钥。"}, 400)
+                return
+            store.save_reader_model_key(user_id, key)
+            self.send_json({"ok": True})
             return
         if path == "/api/chat":
             status, payload = handle_chat(user_id, data)
@@ -370,6 +396,10 @@ def serve(bind_host=None, bind_port=None):
 def main():
     server = serve()
     print(f"SamePage running at http://{server.server_address[0]}:{server.server_address[1]}/")
+    from threading import Thread
+    from backend.services.article_notes import run_worker
+
+    Thread(target=run_worker, daemon=True, name="article-notes").start()
     server.serve_forever()
 
 

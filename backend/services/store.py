@@ -64,6 +64,18 @@ def ensure_user(user_id):
         )
 
 
+def reader_model_key(user_id):
+    with connect() as db:
+        row = db.execute("SELECT api_key FROM reader_model_keys WHERE user_id=?", (user_id,)).fetchone()
+        return row["api_key"] if row else ""
+
+
+def save_reader_model_key(user_id, key):
+    with connect() as db:
+        db.execute("""INSERT INTO reader_model_keys(user_id, api_key) VALUES (?,?)
+            ON CONFLICT(user_id) DO UPDATE SET api_key=excluded.api_key""", (user_id, key))
+
+
 def preferences(user_id):
     ensure_user(user_id)
     with connect() as db:
@@ -550,6 +562,13 @@ def library(user_id):
             if note_count or message_count:
                 item["interaction_at"] = row["last_interaction"]
             articles.append(item)
+        summaries = {row["content_id"]: dict(row) for row in db.execute(
+            """SELECT content_id, summary, status, generated_at FROM article_notes
+            WHERE user_id=?""", (user_id,)
+        )}
+        for item in articles:
+            if item["contentId"] in summaries:
+                item["articleNote"] = summaries[item["contentId"]]
         links = {}
         for row in db.execute(
             """SELECT note_id,session_id,message_id,created_at FROM quote_message_links

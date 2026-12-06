@@ -36,3 +36,7 @@
 @media(max-width:560px){.archive-article{padding:14px}.archive-head,.archive-note{flex-wrap:wrap;gap:6px}.archive-actions{justify-content:flex-start}.archive-chat-dialog h2{font-size:16px}}
 .archive-history-controls{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
 .archive-chat-body .chat-transcript.chat-bubbles{display:flex;flex-direction:column;gap:14px;max-height:none;overflow:visible;padding:2px}
+.archive-ai-note{margin:12px 0;overflow-wrap:anywhere}
+.archive-ai-note small{color:#056de8;font-size:12px}
+.archive-ai-note p{margin:4px 0 0;line-height:1.6}
+.archive-material-type{display:inline-block;margin-inline-end:4px;padding:1px 6px;border-radius:5px;background:#eaf3ff;color:#285785;font-weight:600;white-space:nowrap}

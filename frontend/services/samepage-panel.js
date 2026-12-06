@@ -2,6 +2,8 @@
   const titleNode = document.querySelector('.post-title');
   const bodyNode = document.querySelector('.post-body');
   const hasArticle = Boolean(titleNode && bodyNode);
+  const embeddedPreview = window.self !== window.top && new URLSearchParams(location.search).get('sourcePreview') === '1';
+  if (embeddedPreview) document.body.classList.add('sp-source-preview');
 
   const authorNode = document.querySelector('.post-author .name');
   const articleId = hasArticle ? (location.pathname.match(/article-\d+/) || ['article'])[0] : 'shelf';
@@ -36,7 +38,6 @@
     }
   } catch { sessionId = `reading-${articleId}`; }
   const state = { tab: 'chat', library: null, query: '', selection: '', quote: null, paragraph: null, session: sessionId, messages: [], webSearch: false, searchReturnToChat: false };
-  let highlighterActive = false;
 
   const el = (tag, cls, text) => {
     const node = document.createElement(tag);
@@ -90,23 +91,35 @@
     tabs.append(tab);
   });
   const body = el('div', 'sp-body');
-  let mode = null;
-  if (hasArticle) {
-    mode = el('div', 'sp-mode');
-    const seg = el('div', 'seg');
-    const noteMode = button('随聊随记', 'on', () => { if (state.tab === 'journal') setTab('chat'); });
-    noteMode.setAttribute('aria-pressed', 'true');
-    const diaryMode = button('整理日记', '', () => openJournalWorkspace());
-    diaryMode.setAttribute('aria-pressed', 'false');
-    seg.setAttribute('role', 'group');
-    seg.setAttribute('aria-label', '书友模式');
-    seg.append(noteMode, diaryMode);
-    mode.append(seg);
-    panel.append(head, mode, tabs, body);
-  } else {
-    panel.append(head, tabs, body);
-  }
+  panel.append(head, tabs, body);
   side.append(panel);
+  let drag = null;
+  const positionPanel = (right, bottom) => {
+    const rect = side.getBoundingClientRect();
+    side.style.right = `${Math.max(0, Math.min(right, innerWidth - rect.width))}px`;
+    side.style.bottom = `${Math.max(0, Math.min(bottom, innerHeight - rect.height))}px`;
+  };
+  head.addEventListener('pointerdown', event => {
+    if (!event.isPrimary || event.button !== 0 || event.target.closest('button, a, input')) return;
+    const rect = side.getBoundingClientRect();
+    drag = { id: event.pointerId, x: event.clientX, y: event.clientY,
+      right: innerWidth - rect.right, bottom: innerHeight - rect.bottom };
+    head.setPointerCapture(event.pointerId);
+    side.classList.add('sp-dragging');
+  });
+  head.addEventListener('pointermove', event => {
+    if (drag?.id !== event.pointerId) return;
+    positionPanel(drag.right + drag.x - event.clientX, drag.bottom + drag.y - event.clientY);
+  });
+  head.addEventListener('lostpointercapture', event => {
+    if (drag?.id !== event.pointerId) return;
+    drag = null;
+    side.classList.remove('sp-dragging');
+  });
+  window.addEventListener('resize', () => {
+    if (!side.style.right || !side.classList.contains('sp-open')) return;
+    positionPanel(parseFloat(side.style.right), parseFloat(side.style.bottom));
+  });
   const resizeHandle = button('', 'sp-resize-handle');
   resizeHandle.setAttribute('aria-label', '拖动左上角调整书友面板大小');
   side.append(resizeHandle);
@@ -133,7 +146,7 @@
   resizeHandle.addEventListener('pointercancel', endResize);
   document.body.append(side);
 
-  const launcher = button('', 'sp-mobile-launcher', () => openPanel());
+  const launcher = button('', 'sp-mobile-launcher', () => { if (!launcherMoved) openPanel(); });
   launcher.append(
     el('span', 'sp-launcher-mark', 'S'),
     el('span', 'sp-launcher-copy')
@@ -147,6 +160,37 @@
   launcher.setAttribute('aria-controls', side.id);
   launcher.setAttribute('aria-expanded', 'false');
   document.body.append(launcher);
+  let launcherDrag;
+  let launcherMoved = false;
+  function placeLauncher(left, top) {
+    const rect = launcher.getBoundingClientRect();
+    launcher.style.right = Math.max(0, Math.min(innerWidth - rect.width, innerWidth - rect.width - left)) + 'px';
+    launcher.style.bottom = Math.max(0, Math.min(innerHeight - rect.height, innerHeight - rect.height - top)) + 'px';
+  }
+  launcher.addEventListener('pointerdown', event => {
+    if (!event.isPrimary || event.button !== 0) return;
+    const rect = launcher.getBoundingClientRect();
+    launcherMoved = false;
+    launcherDrag = { id: event.pointerId, x: event.clientX, y: event.clientY, left: rect.left, top: rect.top };
+    launcher.setPointerCapture(event.pointerId);
+  });
+  launcher.addEventListener('pointermove', event => {
+    if (launcherDrag?.id !== event.pointerId) return;
+    const dx = event.clientX - launcherDrag.x;
+    const dy = event.clientY - launcherDrag.y;
+    if (!launcherMoved && Math.hypot(dx, dy) < 5) return;
+    launcherMoved = true;
+    placeLauncher(launcherDrag.left + dx, launcherDrag.top + dy);
+  });
+  launcher.addEventListener('lostpointercapture', () => {
+    launcherDrag = null;
+    setTimeout(() => { launcherMoved = false; }, 0);
+  });
+  window.addEventListener('resize', () => {
+    if (!launcher.style.right) return;
+    const rect = launcher.getBoundingClientRect();
+    placeLauncher(rect.left, rect.top);
+  });
 
   function openPanel() {
     side.classList.add('sp-open');
@@ -178,7 +222,6 @@
   function updateTabs() {
     const hidden = state.tab === 'settings' || state.tab === 'search' || state.tab === 'search-read';
     tabs.hidden = hidden;
-    if (mode) mode.hidden = hidden;
     tabs.querySelectorAll('.sp-tab').forEach((node) => node.classList.toggle('active', node.dataset.tab === state.tab));
   }
 
@@ -351,19 +394,8 @@
     input.setAttribute('aria-label', '给书友发送消息');
     const row = el('div', 'sp-compose-row');
     const tools = el('div', 'sp-compose-tools');
-    const highlighter = button('', 'sp-tool-button sp-highlighter-toggle', () => {
-      highlighterActive = !highlighterActive;
-      document.body.classList.toggle('sp-highlighter-active', highlighterActive);
-      highlighter.setAttribute('aria-pressed', String(highlighterActive));
-      highlighter.setAttribute('aria-label', highlighterActive ? '关闭荧光笔，停止标记文字' : '开启荧光笔，在文章中逐段选择并高亮文字');
-      highlighter.classList.toggle('is-active', highlighterActive);
-      toast(highlighterActive ? '选中文字后，点击旁边的「高亮并记下」' : '已关闭荧光笔提示');
-      if (highlighterActive) closePanel();
-    });
-      highlighter.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m3 16.7 4.3 4.3h2.1l9.7-9.7-6.4-6.4L3 14.6v2.1Zm2.1-1.2 7.7-7.7 3.6 3.6-7.7 7.7H8.1l-3-3v-.6ZM15 3.8l1.4-1.4 6.4 6.4-1.4 1.4L15 3.8ZM3 22h18v-1.8H3V22Z"/></svg><span>荧光笔</span>';
-    highlighter.setAttribute('aria-label', '开启荧光笔，在文章中逐段选择并高亮文字');
-    highlighter.setAttribute('aria-pressed', String(highlighterActive));
-    highlighter.classList.toggle('is-active', highlighterActive);
+    const journalLink = el('a', 'sp-tool-button sp-journal-link', '去整理日记');
+    journalLink.href = hasArticle ? '/library?view=library&article_note=' + encodeURIComponent(articleId) : '/library?view=library';
     const clearHighlights = button('清除高亮', 'sp-tool-button sp-clear-highlights', async () => {
       if (!bodyNode) return toast('先打开一篇文章');
       const marks = [...bodyNode.querySelectorAll('mark.sp-reader-highlight')];
@@ -419,7 +451,7 @@
     webSearch.setAttribute('aria-pressed', String(state.webSearch));
     webSearch.classList.toggle('is-active', state.webSearch);
     const hint = el('span', 'sp-hint', state.webSearch ? '本条消息将搜索知乎公开内容' : 'Enter 发送 · Shift+Enter 换行');
-    tools.append(highlighter, clearHighlights, webSearch);
+    tools.append(journalLink, clearHighlights, webSearch);
     row.append(tools, hint);
     const send = button('发送', 'sp-primary');
     send.type = 'submit'; row.append(send);
@@ -449,6 +481,7 @@
       } catch (error) {
         addMessage('assistant', error.message);
         renderChat();
+        guideEvent('chat-error', { message: error.message });
       }
     });
     input.addEventListener('keydown', (event) => {
@@ -846,6 +879,7 @@
           }), button('放弃草稿', '', () => box.remove()));
           box.append(row);
           generate.append(box);
+          guideEvent('journal-draft-ready');
         } catch (error) { toast(error.message); }
         actionButton.disabled = false;
       }));
@@ -916,13 +950,39 @@
       suggestSection.append(suggestStatus, suggestActions);
       form.append(suggestSection);
       const modelSection = el('section', 'sp-model-settings');
-      modelSection.append(el('h4', '', '模型'));
-      const modelText = status.model?.test_mode
-        ? '当前是测试模型，不是真实的 DeepSeek 回复。密钥写在本机 .env，这个页面不能修改服务器密钥。'
-        : (status.model?.configured
-          ? `已配置 ${status.model.model}。密钥只在本机 .env，页面不会显示或改写密钥。`
-          : '尚未配置模型密钥。请在本机 .env 填写 DEEPSEEK_API_KEY 后重启服务。');
+      modelSection.append(el('h4', '', 'DeepSeek API'));
+      const modelText = status.model?.test_mode ? '当前正在使用测试模型。'
+        : status.model?.configured ? '已配置。输入新密钥可更新当前会话的配置。' : '尚未配置。';
       modelSection.append(el('p', 'sp-field-help', modelText));
+      const keyField = el('label', 'sp-field');
+      keyField.append('DeepSeek API 密钥');
+      const keyInput = el('input');
+      keyInput.type = 'password';
+      keyInput.autocomplete = 'off';
+      keyInput.spellcheck = false;
+      keyInput.placeholder = 'sk-…';
+      keyField.append(keyInput);
+      const keyStatus = el('p', 'sp-field-help', '');
+      keyStatus.setAttribute('role', 'status');
+      const saveKey = button('保存密钥', 'sp-secondary', async () => {
+        const key = keyInput.value.trim();
+        if (!key) { keyStatus.textContent = '请先输入密钥。'; return; }
+        saveKey.disabled = true;
+        try {
+          await request('/api/reader/model-key', { method: 'POST',
+            headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ key }) });
+          keyInput.value = '';
+          keyStatus.textContent = '密钥已保存。';
+        } catch (error) {
+          keyStatus.textContent = error.message;
+        } finally {
+          saveKey.disabled = false;
+        }
+      });
+      keyInput.addEventListener('keydown', event => {
+        if (event.key === 'Enter' && !event.isComposing) { event.preventDefault(); saveKey.click(); }
+      });
+      modelSection.append(keyField, saveKey, keyStatus);
       form.append(modelSection);
       const actions = el('div', 'sp-settings-actions'); actions.append(button('返回', 'sp-secondary', () => setTab('chat')));
       const save = button('保存偏好', 'sp-primary'); save.type = 'submit'; actions.append(save); form.append(actions);
@@ -1102,6 +1162,7 @@
 
   if (hasArticle) {
     restoreHighlights();
+    if (embeddedPreview) return;
     document.addEventListener('selectionchange', () => {
       const selection = getSelection();
       const text = selection?.toString().trim();

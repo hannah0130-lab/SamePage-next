@@ -40,3 +40,16 @@
 - 阅读空间修改 `frontend/index.html`、`frontend/services/bridge.js`、`frontend/services/samepage-space-guide.js`、`frontend/src/zhihu-reading.js`。
 - 阅读端修改 `frontend/services/samepage-panel.js`、`frontend/services/companion-page.js`、`extension/content.js`、`extension/manifest.json`。
 - 回归测试修改 `tests/integration/test_flow.py`。
+
+## 扩展：文章级「书友整理」
+
+- 知乎阅读聊天完成后，以文章 ID 将任务写入 SQLite。新交流将等待时间重置为 40 秒。本地服务在后台串行处理，退出页面不会丢失排队状态。
+- 任务复用现有 DeepSeek 配置，按文章和用户读取阅读消息、引用及随记，校验 JSON 输出。新版本入队后，旧版本结果无法覆盖。失败保留已有结果，15 分钟后重试。
+- 扩展的「浏览」和「日记」从同一接口读取当前结果。目前没有历史版本，也没有把该结果接入桌面网页的日记选材。
+- 隔离测试通过：问候语跳过、有效消息生成并持久化、重复扫描不会重调模型、失败保留上一条结果。三组真实 DeepSeek 调用均返回服务不可用，未产生可验收结果。完整单元测试受临时目录权限影响，浏览器界面尚未验收。
+
+### 网页文章卡片接入
+
+浏览库与日记库读取同一条文章级 AI 随记，显示在文章信息与原文引用之间。未手动保存随记的文章也可在日记库展示生成结果。等待期间页面自动刷新。日期筛选隐藏筛选日之后生成的结果，目前只保留最新版本。
+
+验证：真实 DeepSeek 使用一组隔离测试对话成功生成并保存；前端检查覆盖无手写随记的文章卡片、内容转义和历史日期隐藏。独立日记选材、历史对话按需补整理、三篇真实阅读记录及浏览器截图仍待完成。

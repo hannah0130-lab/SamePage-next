@@ -555,6 +555,14 @@ def handle_chat(user_id, data):
     }
     decision["tools"] = tools
     store.save_decision(user_id, assistant_id, session_id, decision)
+    from backend.services.article_notes import enqueue
+
+    try:
+        enqueue(user_id, context["content_id"], text, assistant_id)
+    except Exception:
+        import logging
+
+        logging.exception("Could not queue article note")
     return 200, {
         "user": {"id": user_message, "content": text},
         "assistant": {"id": assistant_id, "content": reply},
